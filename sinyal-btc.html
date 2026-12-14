@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Cache-Control" content="no-store">
+<title>Sinyal BTC 3 Candle</title>
+<style>
+body{margin:0;padding:16px;background:#0f1218;color:#e8eaf0;font:15px system-ui,sans-serif;max-width:480px;margin-inline:auto}
+.k{background:#1a1f29;border-radius:12px;padding:14px;margin:10px 0}
+.r{display:flex;justify-content:space-between;gap:8px;padding:5px 0}
+#sig{font-size:40px;font-weight:700;text-align:center}
+.up{color:#2fd07f}.dn{color:#ff5c6c}.no{color:#f2b84b}
+select{width:100%;padding:10px;border-radius:8px;background:#1a1f29;color:#e8eaf0;border:1px solid #333}
+small{color:#9aa3b2}
+</style>
+</head>
+<body>
+<h3>BTC/USDT · Perkiraan 3 candle</h3>
+<select id="tf">
+<option value="1m">1 menit</option><option value="5m" selected>5 menit</option>
+<option value="15m">15 menit</option><option value="1h">1 jam</option>
+</select>
+<div class="k"><div id="sig" class="no">MEMUAT</div><div id="price" style="text-align:center;font-size:22px"></div></div>
+<div class="k" id="ind"></div>
+<div class="k" id="risk"></div>
+<div class="k" id="bt"></div>
+<small id="st">Menghubungkan…</small>
+<p><small>Bukan saran keuangan. Sinyal bisa salah; jangan pakai uang yang tidak siap Anda hilangkan.</small></p>
+<script>
+const num=(k,o,h,l,c,v)=>({o:+k[o],h:+k[h],l:+k[l],c:+k[c],v:+k[v]});
+const MIN={'1m':1,'5m':5,'15m':15,'1h':60};
+const binance=host=>[tf=>`${host}/api/v3/klines?symbol=BTCUSDT&interval=${tf}&limit=1000&_=${Date.now()}`,j=>j.map(k=>num(k,1,2,3,4,5))];
+const SOURCES={ // semua daftar diurutkan dari candle terlama ke terbaru
+  'Binance':binance('https://data-api.binance.vision'),
+  'Binance 2':binance('https://api.binance.com'),
+  'Bybit':[tf=>`https://api.bybit.com/v5/market/kline?category=spot&symbol=BTCUSDT&interval=${MIN[tf]}&limit=1000`,j=>j.result.list.map(k=>num(k,1,2,3,4,5)).reverse()],
+  'OKX':[tf=>`https://www.okx.com/api/v5/market/candles?instId=BTC-USDT&bar=${tf==='1h'?'1H':tf}&limit=300`,j=>j.data.map(k=>num(k,1,2,3,4,5)).reverse()],
+  'Coinbase (BTC/USD)':[tf=>`https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=${MIN[tf]*60}`,j=>j.map(k=>num(k,3,2,1,4,5)).reverse()],
+  'Kraken (BTC/USD)':[tf=>`https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=${MIN[tf]}`,j=>j.result.XXBTZUSD.map(k=>num(k,1,2,3,4,6))]
+};
+let source=null;
+const $=id=>document.getElementById(id);
+let busy=false,gen=0,lastOk=null;
+
+function ema(a,n){const k=2/(n+1);let e=a[0];return a.map((v,i)=>e=i?v*k+e*(1-k):v)}
+function wilder(a,n){let e=a[0];return a.map((v,i)=>e=i<n?(e*i+v)/(i+1):(e*(n-1)+v)/n)}
+function indicators(c){
+  const cl=c.map(x=>x.c);
+  const d=cl.map((v,i)=>i?v-cl[i-1]:0);
+  const g=wilder(d.map(x=>Math.max(x,0)),14),l=wilder(d.map(x=>Math.max(-x,0)),14);
+  const m12=ema(cl,12),m26=ema(cl,26),macd=m12.map((v,i)=>v-m26[i]),sg=ema(macd,9);
+  const tr=c.map((x,i)=>i?Math.max(x.h-x.l,Math.abs(x.h-cl[i-1]),Math.abs(x.l-cl[i-1])):x.h-x.l);
+  return{e50:ema(cl,50),e200:ema(cl,200),
+    rsi:g.map((v,i)=>v+l[i]?100*v/(v+l[i]):50),
+    hist:macd.map((v,i)=>v-sg[i]),atr:wilder(tr,14)};
+}
+function signal(c,n,i){
+  const x=c[i],prev=c.slice(i-20,i);
+  const res=Math.max(...prev.map(p=>p.h)),sup=Math.min(...prev.map(p=>p.l));
+  const vol=x.v/(prev.reduce((s,p)=>s+p.v,0)/20),atr=n.atr[i];
+  const trend=x.c>n.e50[i]&&n.e50[i]>n.e200[i]?2:x.c<n.e50[i]&&n.e50[i]<n.e200[i]?-2:0;
+  const rsi=n.rsi[i]>55&&n.rsi[i]<75?1:n.rsi[i]<45&&n.rsi[i]>25?-1:0;
+  const macd=Math.sign(n.hist[i]);
+  const v=vol>1.1?Math.sign(x.c-x.o):0;
+  const sr=x.c>res?1:x.c<sup?-1:res-x.c<atr*.5?-1:x.c-sup<atr*.5?1:0;
+  const score=trend+rsi+macd+v+sr;
+  return{dir:score>=3?1:score<=-3?-1:0,score,trend,vol,res,sup,atr};
+}
+function backtest(c,n){
+  let total=0,win=0;
+  for(let i=200;i+3<c.length;i++){
+    const s=signal(c,n,i);if(!s.dir)continue;
+    total++;if((c[i+3].c-c[i].c)*s.dir>0)win++;
+  }
+  return{total,win};
+}
+const usd=v=>'$'+v.toLocaleString('en-US',{maximumFractionDigits:2});
+const row=(a,b)=>`<div class="r"><span>${a}</span><b>${b}</b></div>`;
+
+function render(c){
+  const live=c[c.length-1];
+  const closed=c.slice(0,-1); // hanya candle yang sudah tutup
+  const n=indicators(closed),i=closed.length-1,s=signal(closed,n,i);
+  $('sig').textContent=s.dir>0?'▲ NAIK':s.dir<0?'▼ TURUN':'TUNGGU';
+  $('sig').className=s.dir>0?'up':s.dir<0?'dn':'no';
+  $('price').textContent=usd(live.c);
+  $('ind').innerHTML=row('Tren EMA 50/200',s.trend>0?'Naik':s.trend<0?'Turun':'Campuran')
+    +row('EMA 50',usd(n.e50[i]))+row('EMA 200',usd(n.e200[i]))
+    +row('RSI 14',n.rsi[i].toFixed(1))+row('MACD histogram',n.hist[i].toFixed(2))
+    +row('ATR 14',usd(s.atr))+row('Volume vs rata-rata',s.vol.toFixed(2)+'×')
+    +row('Resistance',usd(s.res))+row('Support',usd(s.sup))+row('Skor (−6 s/d 6)',s.score);
+  const p=closed[i].c;
+  $('risk').innerHTML=s.dir?row('Harga acuan',usd(p))+row('Stop loss (1,5 ATR)',usd(p-s.dir*1.5*s.atr))
+    +row('Target (2 ATR)',usd(p+s.dir*2*s.atr)):'Indikator belum sepakat. Tidak ada entry.';
+  const b=backtest(closed,n);
+  $('bt').innerHTML=row('Akurasi nyata di data terakhir',b.total?(100*b.win/b.total).toFixed(1)+'%':'—')
+    +row('Benar / total sinyal',b.win+' / '+b.total)+'<small>Belum dipotong biaya dan slippage.</small>';
+}
+
+async function load(name,tf){
+  const [url,parse]=SOURCES[name];
+  const ctl=new AbortController(),t=setTimeout(()=>ctl.abort(),6000);
+  try{
+    const r=await fetch(url(tf),{cache:'no-store',signal:ctl.signal});
+    if(!r.ok)throw 0;
+    const data=parse(await r.json());
+    if(data.length<250)throw 0;
+    return{name,data};
+  }finally{clearTimeout(t)}
+}
+async function get(tf){
+  // pakai sumber terakhir yang berhasil; jika gagal, coba semua sekaligus
+  if(source)try{return await load(source,tf)}catch(e){source=null}
+  const r=await Promise.any(Object.keys(SOURCES).map(n=>load(n,tf)));
+  source=r.name;return r;
+}
+async function clearCache(){
+  try{if(window.caches)for(const k of await caches.keys())if(k.startsWith('sinyal-btc'))await caches.delete(k)}catch(e){}
+}
+async function refresh(){
+  if(busy)return;busy=true;
+  const tf=$('tf').value,my=gen;
+  try{
+    await clearCache();
+    const {name,data}=await get(tf);
+    if(my===gen){render(data);lastOk=new Date();$('st').textContent='Diperbarui '+lastOk.toLocaleTimeString('id-ID')+' · sumber '+name+' · tiap 15 detik'}
+  }catch(e){
+    if(my===gen){
+      $('sig').textContent='OFFLINE';$('sig').className='no';$('risk').textContent='Jangan entry: data tidak terbaru.';
+      $('st').textContent='Gagal mengambil data'+(lastOk?', terakhir '+lastOk.toLocaleTimeString('id-ID'):'')+'. Mencoba lagi otomatis.';
+    }
+  }
+  busy=false;
+  if(my!==gen)refresh();
+}
+$('tf').onchange=()=>{gen++;$('sig').textContent='MEMUAT';$('sig').className='no';$('price').textContent='';for(const id of ['ind','risk','bt'])$(id).innerHTML='';refresh()};
+refresh();setInterval(refresh,15000);
+</script>
+</body>
+</html>
